@@ -9,8 +9,10 @@ import botLayer from '@medplum/bot-layer/package.json' with { type: 'json' };
 import esbuild from 'esbuild';
 import fastGlob from 'fast-glob';
 
-// Find all TypeScript files in your source directory
-const entryPoints = fastGlob.sync('./src/**/*.ts').filter((file) => !file.endsWith('test.ts'));
+// Bots are the only thing deployed to Medplum (see src/scripts/deploy-bots.ts).
+// Globbing all of ./src also bundled the frontend hooks as CJS, which warns on
+// `import.meta` and wastes build time.
+const entryPoints = fastGlob.sync('./src/bots/**/*.ts').filter((file) => !file.endsWith('test.ts'));
 
 const botLayerDeps = Object.keys(botLayer.dependencies);
 

@@ -5,15 +5,16 @@ import type { Parameters } from '@medplum/fhirtypes';
 
 const GRANT_URL = 'https://api.deepgram.com/v1/auth/grant';
 const DEFAULT_TTL_SECONDS = 300;
-const DEFAULT_VOICE_ID = 'aura-2-thalia-en';
+const DEFAULT_VOICE_ID = 'flux-haley-en';
 
 /**
- * Mints a short-lived Deepgram token so the browser can open the Flux (STT) and Aura (TTS) WebSockets
- * without ever holding the long-lived DEEPGRAM_API_KEY. Also returns the configured Aura voice.
+ * Mints a short-lived Deepgram token so the browser can open the Flux STT (/v2/listen) and
+ * Flux TTS (/v2/speak) WebSockets without ever holding the long-lived DEEPGRAM_API_KEY.
+ * Also returns the configured Flux TTS voice.
  *
  * Secrets:
  *  - DEEPGRAM_API_KEY (required)
- *  - DEEPGRAM_VOICE_ID (optional) — Aura TTS voice/model, defaults to aura-2-thalia-en
+ *  - DEEPGRAM_VOICE_ID (optional) — Flux TTS voice/model, defaults to flux-haley-en
  *
  * Output: Parameters with parts:
  *  - access_token (valueString)

@@ -101,9 +101,9 @@ In the Medplum app, open your project's **Admin → Project → Secrets** tab an
 | `DEEPGRAM_API_KEY` | yes | — |
 | `AWS_REGION` | no | `us-east-1` |
 | `BEDROCK_MODEL_ID` | no | `openai.gpt-oss-20b-1:0` |
-| `DEEPGRAM_VOICE_ID` | no | `aura-2-thalia-en` |
+| `DEEPGRAM_VOICE_ID` | no | `flux-haley-en` |
 
-> `DEEPGRAM_VOICE_ID` sets the spoken [Aura voice](https://developers.deepgram.com/docs/tts-models) (e.g. `aura-2-apollo-en`). No redeploy needed — the `deepgram-token` bot reads it and the browser uses it for the next voice session.
+> `DEEPGRAM_VOICE_ID` sets the spoken [Flux TTS voice](https://developers.deepgram.com/docs/flux-tts/voices) (e.g. `flux-sienna-en`). Must be a `flux-*` string — `/v2/speak` rejects Aura models. No redeploy needed — the `deepgram-token` bot reads it and the browser uses it for the next voice session.
 
 > Some regions require a cross-region inference profile id, e.g. `us.openai.gpt-oss-20b-1:0` — set `BEDROCK_MODEL_ID` accordingly.
 

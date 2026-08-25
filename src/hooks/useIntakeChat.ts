@@ -57,6 +57,12 @@ export interface UseIntakeChat {
   readonly start: () => Promise<string>;
   /** One conversational turn; returns the text to speak next and whether the agent asked to submit. */
   readonly submitUserMessage: (text: string) => Promise<{ speak: string; done: boolean }>;
+  /**
+   * Barge-in reconciliation: trim the last assistant message down to what the
+   * patient actually heard, so the next model call isn't told the assistant said
+   * more than it did.
+   */
+  readonly truncateLastAssistant: (spokenText: string) => void;
 }
 
 export function useIntakeChat(questionnaire: Questionnaire): UseIntakeChat {
@@ -101,6 +107,16 @@ export function useIntakeChat(questionnaire: Questionnaire): UseIntakeChat {
     msgCounter.current += 1;
     const msg: ChatMessage = { id: `m${msgCounter.current}`, role, text };
     messagesRef.current = [...messagesRef.current, msg];
+    setMessages(messagesRef.current);
+  }, []);
+
+  const truncateLastAssistant = useCallback((spokenText: string): void => {
+    const spoken = spokenText.trim();
+    const last = messagesRef.current[messagesRef.current.length - 1];
+    if (!last || last.role !== 'assistant' || !spoken || spoken === last.text) {
+      return;
+    }
+    messagesRef.current = [...messagesRef.current.slice(0, -1), { ...last, text: spoken }];
     setMessages(messagesRef.current);
   }, []);
 
@@ -235,6 +251,7 @@ export function useIntakeChat(questionnaire: Questionnaire): UseIntakeChat {
     submitRequested,
     start,
     submitUserMessage,
+    truncateLastAssistant,
   };
 }
 

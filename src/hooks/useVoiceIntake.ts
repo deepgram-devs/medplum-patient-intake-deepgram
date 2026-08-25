@@ -14,14 +14,19 @@ const PCM_WORKLET_URL = `${import.meta.env.BASE_URL}pcm-worklet.js`;
 const DEEPGRAM_TOKEN_BOT = 'deepgram-token';
 const STT_MODEL = 'flux-general-en';
 // Fallback voice if the deepgram-token bot doesn't return one (configure via the
-// DEEPGRAM_VOICE_ID project secret, read by the bot).
-const DEFAULT_VOICE_ID = 'aura-2-thalia-en';
+// DEEPGRAM_VOICE_ID project secret, read by the bot). Must be a flux-* voice —
+// /v2/speak rejects Aura model strings.
+const DEFAULT_VOICE_ID = 'flux-haley-en';
 const STT_SAMPLE_RATE = 16000;
 const TTS_SAMPLE_RATE = 24000;
 
 const FLUX_URL = `wss://api.deepgram.com/v2/listen?model=${STT_MODEL}&encoding=linear16&sample_rate=${STT_SAMPLE_RATE}`;
-const auraUrl = (voiceId: string): string =>
-  `wss://api.deepgram.com/v1/speak?model=${encodeURIComponent(voiceId)}&encoding=linear16&sample_rate=${TTS_SAMPLE_RATE}`;
+const speakUrl = (voiceId: string): string =>
+  `wss://api.deepgram.com/v2/speak?model=${encodeURIComponent(voiceId)}&encoding=linear16&sample_rate=${TTS_SAMPLE_RATE}`;
+
+// /v2/speak drops idle sockets after 60s (NET-0004). Browsers can't emit WebSocket
+// ping frames, so a no-op Configure keeps a quiet session alive between questions.
+const TTS_KEEPALIVE_MS = 30_000;
 
 export type VoiceStatus = 'idle' | 'connecting' | 'listening' | 'thinking' | 'speaking';
 
@@ -66,16 +71,21 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
   const fluxRef = useRef<WebSocket | undefined>(undefined);
   const transcriptRef = useRef('');
 
-  // TTS (Aura → speakers)
-  const auraRef = useRef<WebSocket | undefined>(undefined);
+  // TTS (Flux TTS → speakers)
+  const ttsRef = useRef<WebSocket | undefined>(undefined);
   const playbackCtxRef = useRef<AudioContext | undefined>(undefined);
   const nextStartRef = useRef(0);
   const sourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const isSpeakingRef = useRef(false);
+  // Playback-clock time the current turn's audio started, for Interrupt offsets.
+  const turnStartRef = useRef(0);
+  const keepAliveRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
 
   // Keep the latest chat.submitUserMessage without re-opening sockets.
   const submitRef = useRef(chat.submitUserMessage);
   submitRef.current = chat.submitUserMessage;
+  const truncateRef = useRef(chat.truncateLastAssistant);
+  truncateRef.current = chat.truncateLastAssistant;
 
   const getToken = useCallback(async (): Promise<{ token: string; voiceId: string }> => {
     const bot = await medplum.searchOne('Bot', { name: DEEPGRAM_TOKEN_BOT });
@@ -95,9 +105,16 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
   // --- TTS playback ------------------------------------------------------
 
   const clearTts = useCallback(() => {
-    // Barge-in: destroy buffered agent audio immediately.
+    // Barge-in: report how much audio the patient actually heard, then destroy
+    // what's still buffered locally. Flux TTS answers with SpeechInterrupted
+    // carrying text_spoken, which handleTtsMessage folds back into the history.
+    const ctx = playbackCtxRef.current;
+    const playedMs =
+      isSpeakingRef.current && ctx ? Math.max(0, Math.round((ctx.currentTime - turnStartRef.current) * 1000)) : 0;
     try {
-      auraRef.current?.send(JSON.stringify({ type: 'Clear' }));
+      ttsRef.current?.send(
+        JSON.stringify({ type: 'Interrupt', playback_offset: { type: 'time_ms', value: playedMs } })
+      );
     } catch {
       // socket may be closed
     }
@@ -131,6 +148,9 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
     source.buffer = buffer;
     source.connect(ctx.destination);
     const startAt = Math.max(ctx.currentTime, nextStartRef.current);
+    if (!isSpeakingRef.current) {
+      turnStartRef.current = startAt;
+    }
     source.start(startAt);
     nextStartRef.current = startAt + buffer.duration;
     isSpeakingRef.current = true;
@@ -147,18 +167,41 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
 
   const speakText = useCallback(
     (text: string) => {
-      if (!voiceActiveRef.current || !text.trim() || !auraRef.current) {
+      if (!voiceActiveRef.current || !text.trim() || !ttsRef.current) {
         return;
       }
       try {
-        auraRef.current.send(JSON.stringify({ type: 'Speak', text }));
-        auraRef.current.send(JSON.stringify({ type: 'Flush' }));
+        // Flush ends the turn on /v2/speak; there is no separate Finalize.
+        ttsRef.current.send(JSON.stringify({ type: 'Speak', text }));
+        ttsRef.current.send(JSON.stringify({ type: 'Flush' }));
       } catch {
         // socket not ready
       }
     },
     []
   );
+
+  const handleTtsMessage = useCallback((raw: string) => {
+    let msg: { type?: string; text_spoken?: string; description?: string };
+    try {
+      msg = JSON.parse(raw) as typeof msg;
+    } catch {
+      return;
+    }
+    switch (msg.type) {
+      case 'SpeechInterrupted':
+        if (msg.text_spoken) {
+          truncateRef.current(msg.text_spoken);
+        }
+        break;
+      case 'Error':
+        setVoiceError(msg.description ?? 'Text-to-speech error.');
+        break;
+      default:
+        // Connected / SpeechStarted / Flushed / SpeechMetadata / SessionMetadata / Configure*
+        break;
+    }
+  }, []);
 
   // --- One conversational turn ------------------------------------------
 
@@ -242,17 +285,27 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
 
   const openSockets = useCallback(
     async (token: string, voiceId: string) => {
-      // TTS socket
-      const aura = new WebSocket(auraUrl(voiceId), ['token', token]);
-      aura.binaryType = 'arraybuffer';
-      aura.onmessage = (event) => {
+      // TTS socket (Flux TTS, /v2/speak)
+      const tts = new WebSocket(speakUrl(voiceId), ['token', token]);
+      tts.binaryType = 'arraybuffer';
+      tts.onmessage = (event) => {
         if (typeof event.data === 'string') {
-          return; // JSON control frames (Flushed/Cleared/Metadata)
+          handleTtsMessage(event.data); // JSON frames interleave with binary audio
+          return;
         }
         enqueuePcm(event.data as ArrayBuffer);
       };
-      aura.onerror = () => setVoiceError('Text-to-speech connection error.');
-      auraRef.current = aura;
+      tts.onerror = () => setVoiceError('Text-to-speech connection error.');
+      ttsRef.current = tts;
+      keepAliveRef.current = setInterval(() => {
+        if (tts.readyState === WebSocket.OPEN && !isSpeakingRef.current) {
+          try {
+            tts.send(JSON.stringify({ type: 'Configure', speed: 1 }));
+          } catch {
+            /* noop */
+          }
+        }
+      }, TTS_KEEPALIVE_MS);
 
       // STT socket
       const flux = new WebSocket(FLUX_URL, ['token', token]);
@@ -288,7 +341,7 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
       playbackCtxRef.current = playbackCtx;
       nextStartRef.current = playbackCtx.currentTime;
     },
-    [enqueuePcm, handleFluxMessage]
+    [enqueuePcm, handleFluxMessage, handleTtsMessage]
   );
 
   const stopVoice = useCallback(() => {
@@ -299,8 +352,13 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
     } catch {
       /* noop */
     }
+    if (keepAliveRef.current) {
+      clearInterval(keepAliveRef.current);
+      keepAliveRef.current = undefined;
+    }
     try {
-      auraRef.current?.close();
+      ttsRef.current?.send(JSON.stringify({ type: 'Close' }));
+      ttsRef.current?.close();
     } catch {
       /* noop */
     }
@@ -309,7 +367,7 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
     captureCtxRef.current?.close().catch(() => undefined);
     playbackCtxRef.current?.close().catch(() => undefined);
     fluxRef.current = undefined;
-    auraRef.current = undefined;
+    ttsRef.current = undefined;
     workletRef.current = undefined;
     micStreamRef.current = undefined;
     captureCtxRef.current = undefined;
