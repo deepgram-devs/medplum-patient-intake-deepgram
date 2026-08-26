@@ -21,7 +21,9 @@ const STT_SAMPLE_RATE = 16000;
 const TTS_SAMPLE_RATE = 24000;
 
 const FLUX_URL = `wss://api.deepgram.com/v2/listen?model=${STT_MODEL}&encoding=linear16&sample_rate=${STT_SAMPLE_RATE}`;
-const speakUrl = (voiceId: string): string =>
+// Flux TTS (/v2/speak). `model` is required; linear16 @ 24 kHz returns raw PCM16,
+// which the playback path below consumes directly.
+const ttsUrl = (voiceId: string): string =>
   `wss://api.deepgram.com/v2/speak?model=${encodeURIComponent(voiceId)}&encoding=linear16&sample_rate=${TTS_SAMPLE_RATE}`;
 
 // /v2/speak drops idle sockets after 60s (NET-0004). Browsers can't emit WebSocket
@@ -80,6 +82,9 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
   // Playback-clock time the current turn's audio started, for Interrupt offsets.
   const turnStartRef = useRef(0);
   const keepAliveRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
+  // Cached so the TTS socket can be reopened if it drops mid-conversation.
+  const tokenRef = useRef<string | undefined>(undefined);
+  const voiceIdRef = useRef<string | undefined>(undefined);
 
   // Keep the latest chat.submitUserMessage without re-opening sockets.
   const submitRef = useRef(chat.submitUserMessage);
@@ -165,22 +170,6 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
     sourcesRef.current.push(source);
   }, []);
 
-  const speakText = useCallback(
-    (text: string) => {
-      if (!voiceActiveRef.current || !text.trim() || !ttsRef.current) {
-        return;
-      }
-      try {
-        // Flush ends the turn on /v2/speak; there is no separate Finalize.
-        ttsRef.current.send(JSON.stringify({ type: 'Speak', text }));
-        ttsRef.current.send(JSON.stringify({ type: 'Flush' }));
-      } catch {
-        // socket not ready
-      }
-    },
-    []
-  );
-
   const handleTtsMessage = useCallback((raw: string) => {
     let msg: { type?: string; text_spoken?: string; description?: string };
     try {
@@ -202,6 +191,72 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
         break;
     }
   }, []);
+
+  const openTtsSocket = useCallback(
+    (token: string, voiceId: string): WebSocket => {
+      const ws = new WebSocket(ttsUrl(voiceId), ['token', token]);
+      ws.binaryType = 'arraybuffer';
+      ws.onmessage = (event) => {
+        if (typeof event.data === 'string') {
+          handleTtsMessage(event.data); // JSON frames interleave with binary audio
+          return;
+        }
+        enqueuePcm(event.data as ArrayBuffer);
+      };
+      ws.onerror = () => setVoiceError('Text-to-speech connection error.');
+      ttsRef.current = ws;
+      // Cross-turn prosody lives in this session's state, so keep a quiet socket
+      // alive rather than letting the 60s idle timeout reset the voice.
+      if (keepAliveRef.current) {
+        clearInterval(keepAliveRef.current);
+      }
+      keepAliveRef.current = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN && !isSpeakingRef.current) {
+          try {
+            ws.send(JSON.stringify({ type: 'Configure', speed: 1 }));
+          } catch {
+            /* noop */
+          }
+        }
+      }, TTS_KEEPALIVE_MS);
+      return ws;
+    },
+    [enqueuePcm, handleTtsMessage]
+  );
+
+  const speakText = useCallback(
+    (text: string) => {
+      if (!voiceActiveRef.current || !text.trim()) {
+        return;
+      }
+      // Speak the utterance, then Flush to mark end-of-turn; /v2/speak has no Finalize.
+      const send = (ws: WebSocket): void => {
+        try {
+          ws.send(JSON.stringify({ type: 'Speak', text }));
+          ws.send(JSON.stringify({ type: 'Flush' }));
+        } catch {
+          // socket not ready
+        }
+      };
+      const ws = ttsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        send(ws);
+        return;
+      }
+      if (ws && ws.readyState === WebSocket.CONNECTING) {
+        // The opening question can arrive before the socket finishes connecting.
+        ws.addEventListener('open', () => send(ws), { once: true });
+        return;
+      }
+      // Socket dropped despite the keepalive — reopen and speak once ready.
+      if (!tokenRef.current || !voiceIdRef.current) {
+        return;
+      }
+      const fresh = openTtsSocket(tokenRef.current, voiceIdRef.current);
+      fresh.addEventListener('open', () => send(fresh), { once: true });
+    },
+    [openTtsSocket]
+  );
 
   // --- One conversational turn ------------------------------------------
 
@@ -285,27 +340,12 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
 
   const openSockets = useCallback(
     async (token: string, voiceId: string) => {
+      // Cached for on-demand reconnect if the TTS socket drops mid-conversation.
+      tokenRef.current = token;
+      voiceIdRef.current = voiceId;
+
       // TTS socket (Flux TTS, /v2/speak)
-      const tts = new WebSocket(speakUrl(voiceId), ['token', token]);
-      tts.binaryType = 'arraybuffer';
-      tts.onmessage = (event) => {
-        if (typeof event.data === 'string') {
-          handleTtsMessage(event.data); // JSON frames interleave with binary audio
-          return;
-        }
-        enqueuePcm(event.data as ArrayBuffer);
-      };
-      tts.onerror = () => setVoiceError('Text-to-speech connection error.');
-      ttsRef.current = tts;
-      keepAliveRef.current = setInterval(() => {
-        if (tts.readyState === WebSocket.OPEN && !isSpeakingRef.current) {
-          try {
-            tts.send(JSON.stringify({ type: 'Configure', speed: 1 }));
-          } catch {
-            /* noop */
-          }
-        }
-      }, TTS_KEEPALIVE_MS);
+      openTtsSocket(token, voiceId);
 
       // STT socket
       const flux = new WebSocket(FLUX_URL, ['token', token]);
@@ -336,12 +376,12 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
       sourceNode.connect(worklet);
       workletRef.current = worklet;
 
-      // Playback context for Aura audio.
+      // Playback context for TTS audio.
       const playbackCtx = new AudioContext({ sampleRate: TTS_SAMPLE_RATE });
       playbackCtxRef.current = playbackCtx;
       nextStartRef.current = playbackCtx.currentTime;
     },
-    [enqueuePcm, handleFluxMessage, handleTtsMessage]
+    [openTtsSocket, handleFluxMessage]
   );
 
   const stopVoice = useCallback(() => {
@@ -368,6 +408,8 @@ export function useVoiceIntake(questionnaire: Questionnaire): UseVoiceIntake {
     playbackCtxRef.current?.close().catch(() => undefined);
     fluxRef.current = undefined;
     ttsRef.current = undefined;
+    tokenRef.current = undefined;
+    voiceIdRef.current = undefined;
     workletRef.current = undefined;
     micStreamRef.current = undefined;
     captureCtxRef.current = undefined;

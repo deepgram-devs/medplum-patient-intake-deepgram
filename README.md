@@ -12,7 +12,7 @@ It demonstrates:
 
 - A **voice-first AI form assistant** — real-time speech in/out with interruption (barge-in), plus a text fallback.
 - An **agent-driven flow**: one LLM agent receives the whole form schema + collected data + chat history each turn and decides what to ask, captures multiple fields at once, and handles corrections conversationally.
-- Running the LLM on **Amazon Bedrock** (`openai.gpt-oss-20b`) and speech on **Deepgram** (Flux STT + Aura TTS), all brokered through **Medplum Bots** so no API keys reach the browser.
+- Running the LLM on **Amazon Bedrock** (`openai.gpt-oss-20b`) and speech on **Deepgram** (Flux STT + Flux TTS), all brokered through **Medplum Bots** so no API keys reach the browser.
 - The original demo: building an intake form, converting the response into structured FHIR (`Patient`, `Coverage`, `Observation`, …), conditional questionnaire flows, and using [Medplum React Components](https://storybook.medplum.com/?path=/docs/medplum-introduction--docs).
 
 ## The voice intake experience
@@ -30,8 +30,8 @@ mic → PCM16 worklet → Flux STT WS ══════════════
    apply updates/clear ◄── {updates, clear, assistantMessage, submit} ◄──
    live-fill QuestionnaireForm
               ▼ spoken reply
-   Aura TTS WS: {Speak}+{Flush} ◄══════════════════════════════════════════════► Deepgram Aura
-   barge-in: {Clear} + drain local audio on user speech                            (v1/speak)
+   Flux TTS WS: {Speak}+{Flush} ◄═════════════════════════════════════════════► Deepgram Flux TTS
+   barge-in: {Interrupt} + drain local audio on user speech                        (v2/speak)
 
    token: executeBot(deepgram-token) → short-lived Deepgram token (never expose the key)
    submit → createResource(QuestionnaireResponse) → existing intake-form bot builds the Patient
@@ -47,7 +47,7 @@ Key additions for the AI assistant:
 
 - `src/pages/IntakeChatPage.tsx` — the split-view voice/chat page.
 - `src/hooks/useIntakeChat.ts` — the agent loop: builds the form schema, calls the `intake-chat` bot each turn, applies `updates`/`clear`, and rebuilds the live `QuestionnaireResponse`.
-- `src/hooks/useVoiceIntake.ts` — Deepgram Flux STT + Aura TTS with barge-in, wrapping the agent.
+- `src/hooks/useVoiceIntake.ts` — Deepgram Flux STT + Flux TTS with barge-in, wrapping the agent.
 - `public/pcm-worklet.js` — AudioWorklet that streams 16 kHz PCM to Flux.
 - `src/bots/core/intake-chat.ts` — the Bedrock agent bot (hand-signed SigV4, no AWS SDK).
 - `src/bots/core/deepgram-token.ts` — mints a short-lived Deepgram token (falls back to the API key if the key lacks grant permission).
